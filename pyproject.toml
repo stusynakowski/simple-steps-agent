@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "simple-steps-agent"
+version = "0.1.0"
+description = "The Simple Steps copilot's builder: one checked formula at a time, from a small prompt"
+readme = "README.md"
+requires-python = ">=3.10"
+# None on purpose: the platform supplies the model, the tools and the checker.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

@@ -53,7 +53,7 @@ from SIMPLE_STEPS.agent.model import Agent
 
 app = App(tools=[...], agent=Agent(
     model="qwen2.5-coder:3b",                    # writes the formulas
-    planner="qwen2.5:14b-instruct",              # plans; default: the same model
+    planner="qwen2.5:14b-instruct",              # plans and judges results
     top_tools=4,                                 # tools shown when the plan names none
     embed_model="nomic-embed-text",              # find tools by meaning; default: by words
     remember=True,                               # keep finished workflows as examples

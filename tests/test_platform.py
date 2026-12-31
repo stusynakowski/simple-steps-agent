@@ -270,3 +270,110 @@ def test_the_taught_syntax_is_what_core_accepts():
             continue
         formula = form.replace("=tool[", "=count[" if "collapse" in form else "=order_value[")
         assert stepwise._core_problem(formula, lambda name: table) is None, formula
+
+
+def planner_that_writes(formula):
+    return Agent(generate=lambda m: json.dumps({"summary": "", "plan": PLAN})
+                 if m[0]["content"] == copilot.PLAN_PROMPT else formula)
+
+
+def test_a_formula_that_just_failed_is_not_proposed_again():
+    failed = "=order_value[mod.map()](wf['orders'])"           # as GOOD, but for its quotes
+    steps = [{"name": "orders", "formula": GOOD["orders"], "status": "completed"},
+             {"name": "values", "formula": failed, "status": "error", "error": "rows don't match"}]
+    fixed = '=order_value[mod.map(), mod.name("v")](wf["orders"])'
+
+    def after(planner):
+        agent = Agent(planner=planner, generate=scripted({"values": [GOOD["values"]] * 3}, []))
+        session = building(agent)
+        copilot.turn(agent, session, steps=steps)
+        return session
+
+    stuck = after(planner_that_writes(GOOD["values"]))
+    assert "just failed: rows don't match" in changes(stuck)["values"]["problem"]
+    assert "Replan" in stuck["messages"][-1]["content"]
+    assert changes(after(planner_that_writes(fixed)))["values"]["formula"] == fixed
+
+
+def test_a_failed_step_may_stay_as_it_is_when_what_it_reads_is_fixed():
+    steps = [{"name": "orders", "formula": "=shop_orders[mod.source()](nope=1)", "status": "error", "error": "no nope"},
+             {"name": "values", "formula": GOOD["values"], "status": "error", "error": "orders is invalid"}]
+    agent = Agent(generate=scripted({"orders": [GOOD["orders"]], "values": [GOOD["values"]]}, []))
+    session = building(agent)
+    copilot.turn(agent, session, steps=steps)
+    assert {n: c["problem"] for n, c in changes(session).items()} == {"orders": None}
+
+
+@simple_step_tool
+def cut_price(value: float, percent: float = 10) -> float:
+    """A price after a percentage off."""
+    return value * (1 - percent / 100)
+
+
+def one_step(monkeypatch, step, answers, steps, outputs):
+    """Build *step* alone, on *steps* whose outputs are *outputs*."""
+    from SIMPLE_STEPS import engine
+    monkeypatch.setattr(engine, "get_value", lambda ref, session_id=None: outputs.get(ref))
+    agent = Agent(retries=len(answers) - 1, generate=lambda m: answers.pop(0))
+    plan = {"steps": [step]}
+    result = stepwise.build(agent, {"title": "t", "check": "c"}, plan, [step["name"]], {}, steps, {}, None)
+    return {c["name"]: (c["formula"].replace("'", '"'), c["problem"]) for c in result["changes"]}
+
+
+def test_a_lost_column_is_brought_back_beside_the_maps_result(monkeypatch):
+    import pandas as pd
+    orders = pd.DataFrame({"city": ["A", "B"], "price": [1.0, 2.0], "quantity": [1, 2]})
+    steps = [{"name": "o", "formula": "=shop_orders[mod.source()]()", "output_ref": "o"},
+             {"name": "v", "formula": '=order_value[mod.map(), mod.name("value")](wf["o"])', "output_ref": "v"}]
+    outputs = {"o": orders, "v": pd.DataFrame({"value": [1.0, 4.0]})}
+    step = {"name": "s", "tool": "count", "purpose": "", "reads": ["v"]}
+    assert one_step(monkeypatch, step, ['=count[mod.collapse(by="city")](wf["v"])'], steps, outputs) == {
+        "s_input": ('=zip_(wf["o"], wf["v"])', None), "s": ('=count[mod.collapse(by="city")](wf["s_input"])', None)}
+    nowhere = one_step(monkeypatch, step, ['=count[mod.collapse(by="planet")](wf["v"])'], steps, outputs)
+    assert list(nowhere) == ["s"] and "planet" in nowhere["s"][1]
+
+
+def test_a_value_the_plan_sets_must_be_passed(monkeypatch):
+    raw = {"steps": [{"name": "c", "tool": "cut_price", "arguments": {"percent": 25, "value": "total", "made_up": 1}}]}
+    step = copilot.check_plan(raw, [], {})[0]["steps"][0]
+    assert step["arguments"] == {"percent": 25}
+    left_out, passed = '=cut_price[mod.map()](wf["v"])', '=cut_price[mod.map()](wf["v"], percent=25)'
+    steps = [{"name": "v", "formula": "=shop_orders[mod.source()]()"}]
+    assert one_step(monkeypatch, step, [left_out, passed], steps, {}) == {"c": (passed, None)}
+    assert "percent=25" in one_step(monkeypatch, step, [left_out], steps, {})["c"][1]
+
+
+def test_the_planner_judges_a_milestone_by_the_goal_and_the_formulas():
+    seen = []
+
+    def judge(messages):
+        if messages[0]["content"] == copilot.PLAN_PROMPT:
+            return json.dumps({"summary": "", "plan": PLAN})
+        seen.append(messages[-1]["content"])
+        return '{"done": true, "reason": "Fine."}'
+
+    agent = Agent(planner=Agent(generate=judge), generate=lambda m: pytest.fail("the builder was asked"))
+    session = building(agent)
+    copilot.turn(agent, session, steps=[{"name": n, "formula": f, "status": "completed"} for n, f in GOOD.items()])
+    assert session["phase"] == "done" and "Value every order" in seen[0] and GOOD["values"] in seen[0]
+
+
+def test_the_judge_is_told_how_columns_are_ordered():
+    import pandas as pd
+    table = pd.DataFrame({"#o": [1, 2, 3], "up": [1, 2, 2], "down": [3, 2, 1], "no": [1, 3, 2], "same": [1, 1, 1],
+                          "text": ["a", "b", "c"]})
+    assert copilot._order(table) == "; order: up lowest first, down highest first, no not sorted"
+    assert copilot._order(table[:1]) == copilot._order(3) == ""
+
+
+def test_only_the_last_milestone_is_judged_by_the_goal(monkeypatch):
+    monkeypatch.setitem(PLAN, "milestones", [
+        {"title": "Orders", "steps": ["orders"], "check": "there are orders"}, *PLAN["milestones"]])
+    seen = []
+    agent = Agent(generate=lambda m: json.dumps({"summary": "", "plan": PLAN}) if m[0]["content"] == copilot.PLAN_PROMPT
+                  else seen.append(m[-1]["content"]) or '{"reason": "Fine.", "done": true}')
+    session = building(agent)
+    steps = [{"name": n, "formula": f, "status": "completed"} for n, f in GOOD.items()]
+    copilot.turn(agent, session, steps=steps)
+    copilot.turn(agent, session, steps=steps)
+    assert ["Value every order" in s for s in seen] == [False, True]

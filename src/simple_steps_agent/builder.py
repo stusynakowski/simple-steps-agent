@@ -44,7 +44,8 @@ def build_steps(specs: Sequence[StepSpec], *,
                 check: Callable[[StepSpec, str, List[BuiltStep]], Optional[str]],
                 syntax: str, notes: str = "", retries: int = 2,
                 helper: Optional[Callable[[List[Dict[str, str]]], str]] = None,
-                taken: Collection[str] = ()) -> List[BuiltStep]:
+                taken: Collection[str] = (),
+                mend: Optional[Callable[[StepSpec, str, List[BuiltStep]], str]] = None) -> List[BuiltStep]:
     """Build *specs* in order.
 
     *ask* sends messages and returns text; *tools* gives a step's tool cards;
@@ -52,7 +53,8 @@ def build_steps(specs: Sequence[StepSpec], *,
     be used, or None. The last two are given what this call has built so far.
     *helper* asks another model, usually a larger one, when *ask*'s is stuck.
     An operation nested in a formula becomes a step before it, named so that
-    it's none of *taken* or *specs*.
+    it's none of *taken* or *specs*. *mend* may correct a formula mechanically
+    before it's checked; it returns the formula to use.
     """
     system = system_prompt(syntax)
     built: List[BuiltStep] = []
@@ -71,7 +73,7 @@ def build_steps(specs: Sequence[StepSpec], *,
             repeated, formula = answer == formula, answer
             extra: List[BuiltStep] = []
             names = {*taken, *(s.name for s in specs), *(b.name for b in built)}
-            for name, part in split_nested(spec.name, answer, names):
+            for name, part in split_nested(spec.name, mend(spec, answer, built) if mend else answer, names):
                 one = spec if name == spec.name else replace(spec, name=name, formula="", error="")
                 problem = check(one, part, built + extra) or ""
                 if problem:
